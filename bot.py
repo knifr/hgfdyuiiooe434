@@ -37,8 +37,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("friend-bot")
 
 # ───────────────────────── настройки (через переменные окружения) ─────────────────────────
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-GROQ_API_KEY = os.environ["GROQ_API_KEY"]
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip().strip("\"'")
+GROQ_API_KEY = os.environ["GROQ_API_KEY"].strip().strip("\"'")
+LAST_ERROR = ""
 
 # Основная модель для болтовни. MODEL=groq/compound — бот сам ищет в интернете.
 MODEL = os.getenv("MODEL", "llama-3.3-70b-versatile")
@@ -616,7 +617,9 @@ async def generate(chat_id: int, instruction: str, allow_skip: bool = False) -> 
     try:
         text = await groq([{"role": "system", "content": system},
                            {"role": "user", "content": user}])
-    except Exception:
+    except Exception as e:
+        global LAST_ERROR
+        LAST_ERROR = str(e)[:300]
         log.exception("ошибка генерации")
         return None
     text = re.sub(rf"^{re.escape(BOT_NAME)}\s*:\s*", "", text).strip()
@@ -732,6 +735,19 @@ async def cmd_start(m: Message):
                    "Хотите музыку — просто попросите или /music название")
 
 
+@dp.message(Command("debug"))
+async def cmd_debug(m: Message):
+    info = (f"ключ Groq: {len(GROQ_API_KEY)} символов, начинается с gsk_: {GROQ_API_KEY.startswith('gsk_')}\n"
+            f"модель: {MODEL}\nбыстрая модель: {FAST_MODEL}\nffmpeg: {'есть' if FFMPEG else 'нет'}")
+    for model in dict.fromkeys([MODEL, FAST_MODEL]):
+        try:
+            out = await groq([{"role": "user", "content": "скажи ок"}], model=model, max_tokens=10)
+            info += f"\n✅ {model}: работает ({out[:20]})"
+        except Exception as e:
+            info += f"\n❌ {model}: {str(e)[:300]}"
+    await m.answer(info)
+
+
 @dp.message(Command("music"))
 async def cmd_music(m: Message, command: CommandObject):
     touch_chat(m)
@@ -800,6 +816,8 @@ async def on_message(m: Message):
             allow_skip=not addressed,
         )
         if not text:
+            if addressed and m.chat.type == "private" and LAST_ERROR:
+                await m.answer(f"⚠️ не смог ответить, ошибка Groq: {LAST_ERROR}")
             return
         history[chat_id].append((BOT_NAME, text))
         if addressed:
