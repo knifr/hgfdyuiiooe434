@@ -24,7 +24,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ContentType
 from aiogram.filters import Command, CommandObject
-from aiogram.types import BufferedInputFile, Message
+from aiogram.types import BufferedInputFile, Message, MessageReactionUpdated, ReactionTypeEmoji
 from aiohttp import web
 
 try:  # ffmpeg-бинарник приходит с пакетом imageio-ffmpeg, отдельно ставить не надо
@@ -61,6 +61,9 @@ BORED_MAX_STREAK = int(os.getenv("BORED_MAX_STREAK", "2"))
 NIGHT_START = int(os.getenv("NIGHT_START", "1"))
 NIGHT_END = int(os.getenv("NIGHT_END", "9"))
 HISTORY_LEN = int(os.getenv("HISTORY_LEN", "40"))
+REACT_CHANCE = float(os.getenv("REACT_CHANCE", "0.25"))          # шанс поставить реакцию на обычное сообщение
+BOT_ARGUE_CHANCE = float(os.getenv("BOT_ARGUE_CHANCE", "0.7"))   # шанс влезть, когда боты спорят между собой
+BOT_CHAIN_MAX = int(os.getenv("BOT_CHAIN_MAX", "6"))             # защита от бесконечной переписки ботов
 # 1 — разбирать всё медиа в чате (бот "в курсе" всего), 0 — только то, что адресовано ему (экономит лимиты Groq)
 ANALYZE_ALL_MEDIA = os.getenv("ANALYZE_ALL_MEDIA", "1") == "1"
 
@@ -70,7 +73,7 @@ STATE_FILE = Path("state.json")
 MAX_DL = 20 * 1024 * 1024    # лимит Telegram Bot API на скачивание
 MAX_IMG = 3 * 1024 * 1024    # base64-картинка у Groq до 4 МБ
 
-SYSTEM = f"""Ты — {BOT_NAME}, полноценный участник дружеского телеграм-чата, а не ассистент.
+SYSTEM = """Ты — __NAME__, полноценный участник дружеского телеграм-чата, а не ассистент.
 Общаешься как живой друг: неформально, коротко (обычно 1–2 предложения), с юмором, подколами, \
 иногда со сленгом и эмодзи (не в каждом сообщении). Никаких "чем могу помочь", лекций, длинных списков \
 и извинений без причины. Ты бот этой компании, и это нормально — не изображай человека, но и не \
@@ -96,9 +99,18 @@ BORED_IDEAS = [
 MUSIC_RE = re.compile(
     r"(скин|кин|вруби|включи|поставь|пришли|дай|найди|закинь|подбер|посоветуй).{0,30}"
     r"(песн|трек|музык|мелоди|послуш|композиц)"
-    r"|что.{0,10}послуша|музык[уаеи]\b",
+    r"|что.{0,10}послуша|музык[уаеи]\b|mp3|мп3",
     re.IGNORECASE,
 )
+
+TRIGGER_RE = re.compile(
+    r"\b(братан\w*|братух\w*|братиш\w*|брат|бро|чувак\w*|чел|пацаны|пацан|братва|бруда|мужик\w*|bro|dude)\b",
+    re.IGNORECASE,
+)
+# Разрешённые Telegram бесплатные реакции (подмножество)
+REACTIONS = ["👍", "🔥", "😁", "🤣", "❤", "👏", "🤝", "💯", "😎", "🗿", "👀", "🤔", "🤡", "😱", "🎉",
+             "🫡", "🤓", "💩", "👌", "🆒", "😢", "🤯", "😈", "🙏"]
+BRO_REACTIONS = ["🤝", "🔥", "😎", "💯", "🫡", "🆒"]
 
 VISION_PROMPT = (
     "Опиши по-русски в 1–3 предложениях, что на изображении. Если есть текст — перескажи главное. "
@@ -138,6 +150,11 @@ def save_state():
         STATE_FILE.write_text(json.dumps(chats, ensure_ascii=False), "utf-8")
     except Exception:
         log.exception("не смог сохранить state.json")
+
+
+def bname(chat_id: int) -> str:
+    """Имя бота в конкретном чате (задаётся через /nameo)."""
+    return chats.get(chat_id, {}).get("name") or BOT_NAME
 
 
 def bored_delay() -> int:
@@ -607,7 +624,7 @@ def transcript(chat_id: int) -> str:
 
 async def generate(chat_id: int, instruction: str, allow_skip: bool = False) -> str | None:
     c = chats.get(chat_id, {})
-    system = SYSTEM
+    system = SYSTEM.replace("__NAME__", bname(chat_id))
     if c.get("notes"):
         system += f"\n\nЧто ты знаешь про эту компанию:\n{c['notes']}"
     system += f"\n\nСейчас {datetime.now(TZ):%H:%M} по местному времени."
@@ -622,7 +639,7 @@ async def generate(chat_id: int, instruction: str, allow_skip: bool = False) -> 
         LAST_ERROR = str(e)[:300]
         log.exception("ошибка генерации")
         return None
-    text = re.sub(rf"^{re.escape(BOT_NAME)}\s*:\s*", "", text).strip()
+    text = re.sub(rf"^{re.escape(bname(chat_id))}\s*:\s*", "", text).strip()
     if not text or text.upper().startswith("SKIP"):
         return None
     return text[:3500]
@@ -699,7 +716,7 @@ async def deliver_track(chat_id: int, request: str, reply_to: Message | None = N
         await reply_to.reply_audio(**kwargs)
     else:
         await bot.send_audio(chat_id, **kwargs)
-    history[chat_id].append((BOT_NAME, f"[скинул трек: {artist} — {title}]"))
+    history[chat_id].append((bname(chat_id), f"[скинул трек: {artist} — {title}]"))
     return True
 
 
@@ -748,6 +765,58 @@ async def pick_models():
     VISION_MODELS = ok or VISION_MODELS
 
 
+# ───────────────────────── реакции ─────────────────────────
+def top_reactions(chat_id: int, n: int = 5) -> list[str]:
+    stats = chats.get(chat_id, {}).get("react_stats", {})
+    return [e for e, _ in sorted(stats.items(), key=lambda x: -x[1])[:n] if e in REACTIONS]
+
+
+def weighted_reaction(chat_id: int) -> str:
+    """Любимые реакции чата (которые ставят люди) выпадают чаще — так бот 'учится'."""
+    stats = chats.get(chat_id, {}).get("react_stats", {})
+    weights = [1 + 3 * stats.get(e, 0) for e in REACTIONS]
+    return random.choices(REACTIONS, weights=weights, k=1)[0]
+
+
+async def pick_reaction(chat_id: int, text: str) -> str:
+    fav = top_reactions(chat_id)
+    prompt = (
+        f"Сообщение в дружеском чате: «{text[:300]}»\n"
+        f"Выбери ОДНУ эмодзи-реакцию, которую поставил бы живой человек. Варианты: {' '.join(REACTIONS)}\n"
+        + (f"В этом чате люди чаще всего ставят: {' '.join(fav)}\n" if fav else "")
+        + 'Верни JSON: {"emoji": "🔥"}'
+    )
+    try:
+        raw = await groq([{"role": "user", "content": prompt}], model=FAST_MODEL,
+                         temperature=0.8, max_tokens=30, json_mode=True)
+        e = json.loads(raw).get("emoji", "").strip()
+        if e in REACTIONS:
+            return e
+    except Exception:
+        log.warning("не смог выбрать реакцию через модель")
+    return weighted_reaction(chat_id)
+
+
+async def set_reaction(m: Message, emoji: str):
+    try:
+        await bot.set_message_reaction(m.chat.id, m.message_id, reaction=[ReactionTypeEmoji(emoji=emoji)])
+    except Exception as e:
+        log.warning("реакция %s не поставилась: %s", emoji, str(e)[:150])
+
+
+async def react_task(m: Message, text: str, trigger: bool):
+    if trigger:
+        await set_reaction(m, random.choice(BRO_REACTIONS))
+    else:
+        await set_reaction(m, await pick_reaction(m.chat.id, text))
+
+
+def bots_arguing(chat_id: int) -> bool:
+    """Последние реплики — переписка нескольких ботов (спор)."""
+    last = list(history[chat_id])[-4:]
+    return sum(1 for n, _ in last if n.endswith("[бот]")) >= 2
+
+
 # ───────────────────────── диспетчер ─────────────────────────
 dp = Dispatcher()
 
@@ -756,17 +825,21 @@ HANDLED = {ContentType.TEXT, ContentType.VOICE, ContentType.VIDEO_NOTE, ContentT
            ContentType.AUDIO}
 
 
-def name_mentioned(text: str) -> bool:
+def name_mentioned(text: str, chat_id: int = 0) -> bool:
     t = (text or "").lower()
     if BOT_USERNAME and f"@{BOT_USERNAME.lower()}" in t:
         return True
-    return any(re.search(rf"\b{re.escape(n)}\b", t) for n in NAMES)
+    names = list(NAMES)
+    custom = chats.get(chat_id, {}).get("name")
+    if custom:
+        names.append(custom.lower())
+    return any(re.search(rf"\b{re.escape(n)}\b", t) for n in names)
 
 
 def is_addressed(m: Message, text: str) -> bool:
     if m.chat.type == "private":
         return True
-    if name_mentioned(text):
+    if name_mentioned(text, m.chat.id):
         return True
     r = m.reply_to_message
     return bool(r and r.from_user and r.from_user.id == BOT_ID)
@@ -777,7 +850,39 @@ async def cmd_start(m: Message):
     touch_chat(m)
     save_state()
     await m.answer("о, я тут 👋 пишите, болтаем. Голосовые, кружки, фото, гифки, файлы и ссылки я тоже вижу. "
-                   "Хотите музыку — просто попросите или /music название")
+                   "Хотите музыку — просто попросите или /music название. Имя мне можно дать командой /nameo Имя")
+
+
+@dp.message(Command("nameo"))
+async def cmd_nameo(m: Message, command: CommandObject):
+    c = touch_chat(m)
+    arg = (command.args or "").strip()
+    if not arg:
+        await m.reply(f"меня тут зовут {bname(m.chat.id)}. Сменить: /nameo Новое имя (или /nameo сброс)")
+        return
+    if arg.lower() in ("сброс", "reset"):
+        c.pop("name", None)
+        save_state()
+        await m.reply(f"ок, вернул имя по умолчанию: {BOT_NAME}")
+        return
+    name = re.sub(r"\s+", " ", arg)[:32]
+    c["name"] = name
+    save_state()
+    await m.reply(f"ок, теперь я {name} 😎")
+
+
+@dp.message_reaction()
+async def on_reaction(ev: MessageReactionUpdated):
+    """Учимся: запоминаем, какие реакции люди ставят в этом чате."""
+    if ev.user and ev.user.is_bot:
+        return
+    c = chats.setdefault(ev.chat.id, {})
+    stats = c.setdefault("react_stats", {})
+    old = {r.emoji for r in ev.old_reaction if isinstance(r, ReactionTypeEmoji)}
+    for r in ev.new_reaction:
+        if isinstance(r, ReactionTypeEmoji) and r.emoji not in old:
+            stats[r.emoji] = stats.get(r.emoji, 0) + 1
+    save_state()
 
 
 @dp.message(Command("debug"))
@@ -820,7 +925,7 @@ async def on_message(m: Message):
         await bot.send_chat_action(chat_id, ChatAction.TYPING) if addressed else None
         async with media_sem:
             content, spoken = await describe(m, analyze, addressed)
-    if spoken and name_mentioned(spoken):
+    if spoken and name_mentioned(spoken, chat_id):
         addressed = True
 
     name = m.from_user.full_name + (" [бот]" if is_bot else "")
@@ -838,12 +943,18 @@ async def on_message(m: Message):
         if c["human_count"] % 10 == 0:
             save_state()
 
+    trigger = bool(base_text and TRIGGER_RE.search(base_text))
+    if trigger or random.random() < (REACT_CHANCE / 2 if is_bot else REACT_CHANCE):
+        asyncio.create_task(react_task(m, base_text or content, trigger and not is_bot))
+
+    argue = False
     if is_bot:
-        if c["bot_chain"] >= 4:  # защита от бесконечной переписки ботов
+        if c["bot_chain"] >= BOT_CHAIN_MAX:  # защита от бесконечной переписки ботов
             return
-        should = addressed or random.random() < BOT_REPLY_CHANCE
+        argue = bots_arguing(chat_id)
+        should = addressed or random.random() < (BOT_ARGUE_CHANCE if argue else BOT_REPLY_CHANCE)
     else:
-        should = addressed or random.random() < RANDOM_CHANCE
+        should = addressed or random.random() < RANDOM_CHANCE or (trigger and random.random() < 0.5)
     if not should:
         return
 
@@ -855,16 +966,21 @@ async def on_message(m: Message):
 
         await bot.send_chat_action(chat_id, ChatAction.TYPING)
         await asyncio.sleep(random.uniform(1, 3.5))
-        text = await generate(
-            chat_id,
-            "Ответь на последнее сообщение так, как ответил бы друг в чате.",
-            allow_skip=not addressed,
-        )
+        if argue and not addressed:
+            instruction = ("Другие боты в чате спорят между собой. Влезь в спор: займи чёткую позицию, "
+                           "подколи спорщиков или поддержи одну из сторон. Коротко, с огоньком, "
+                           "не соглашайся со всеми подряд.")
+        elif trigger and not is_bot:
+            instruction = ("К тебе обратились по-братски (братан/чувак и т.п.). Ответь коротко, "
+                           "по-пацански и в тему, с юмором.")
+        else:
+            instruction = "Ответь на последнее сообщение так, как ответил бы друг в чате."
+        text = await generate(chat_id, instruction, allow_skip=not addressed)
         if not text:
             if addressed and m.chat.type == "private" and LAST_ERROR:
                 await m.answer(f"⚠️ не смог ответить, ошибка Groq: {LAST_ERROR}")
             return
-        history[chat_id].append((BOT_NAME, text))
+        history[chat_id].append((bname(chat_id), text))
         if addressed:
             await m.reply(text)
         else:
@@ -902,7 +1018,7 @@ async def bored_loop():
                         text = await generate(chat_id, random.choice(BORED_IDEAS))
                         if text:
                             await bot.send_message(chat_id, text)
-                            history[chat_id].append((BOT_NAME, text))
+                            history[chat_id].append((bname(chat_id), text))
                 except Exception:
                     log.exception("не смог написать сам (бот не в чате / кикнули?)")
                 c["last_activity"] = time.time()
