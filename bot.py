@@ -703,6 +703,51 @@ async def deliver_track(chat_id: int, request: str, reply_to: Message | None = N
     return True
 
 
+# ───────────────────────── автоподбор моделей ─────────────────────────
+NOT_CHAT = ("whisper", "guard", "tts", "orpheus", "playai", "safeguard", "embed")
+PREF_MAIN = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "openai/gpt-oss-20b",
+             "meta-llama/llama-4-maverick-17b-128e-instruct", "qwen/qwen3-32b", "llama-3.1-8b-instant"]
+PREF_FAST = ["llama-3.1-8b-instant", "openai/gpt-oss-20b", "llama-3.3-70b-versatile", "openai/gpt-oss-120b"]
+PREF_VISION = ["meta-llama/llama-4-scout-17b-16e-instruct", "meta-llama/llama-4-maverick-17b-128e-instruct"]
+AVAILABLE: list[str] = []
+
+
+async def pick_models():
+    """Спрашивает у Groq, какие модели доступны ключу, и заменяет недоступные."""
+    global MODEL, FAST_MODEL, STT_MODEL, VISION_MODELS, AVAILABLE
+    try:
+        async with http.get("https://api.groq.com/openai/v1/models",
+                            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                            timeout=aiohttp.ClientTimeout(total=20)) as r:
+            data = await r.json()
+            if r.status != 200:
+                log.error("список моделей Groq: %s %s", r.status, data)
+                return
+        AVAILABLE = [m["id"] for m in data.get("data", []) if m.get("active", True)]
+    except Exception:
+        log.exception("не смог получить список моделей")
+        return
+    log.info("доступные модели Groq: %s", ", ".join(AVAILABLE))
+    chat = [m for m in AVAILABLE if not any(x in m.lower() for x in NOT_CHAT)]
+
+    def choose(current: str, prefs: list[str]) -> str:
+        if current == "groq/compound" or current in AVAILABLE:
+            return current
+        for p in prefs:
+            if p in AVAILABLE:
+                return p
+        return chat[0] if chat else current
+
+    new_main, new_fast = choose(MODEL, PREF_MAIN), choose(FAST_MODEL, PREF_FAST)
+    if (new_main, new_fast) != (MODEL, FAST_MODEL):
+        log.warning("модели заменены: %s→%s, %s→%s", MODEL, new_main, FAST_MODEL, new_fast)
+    MODEL, FAST_MODEL = new_main, new_fast
+    if STT_MODEL not in AVAILABLE:
+        STT_MODEL = next((m for m in AVAILABLE if "whisper" in m), STT_MODEL)
+    ok = [m for m in VISION_MODELS if m in AVAILABLE] or [m for m in PREF_VISION if m in AVAILABLE]
+    VISION_MODELS = ok or VISION_MODELS
+
+
 # ───────────────────────── диспетчер ─────────────────────────
 dp = Dispatcher()
 
@@ -738,7 +783,7 @@ async def cmd_start(m: Message):
 @dp.message(Command("debug"))
 async def cmd_debug(m: Message):
     info = (f"ключ Groq: {len(GROQ_API_KEY)} символов, начинается с gsk_: {GROQ_API_KEY.startswith('gsk_')}\n"
-            f"модель: {MODEL}\nбыстрая модель: {FAST_MODEL}\nffmpeg: {'есть' if FFMPEG else 'нет'}")
+            f"модель: {MODEL}\nбыстрая модель: {FAST_MODEL}\nкартинки: {', '.join(VISION_MODELS)}\nречь: {STT_MODEL}\nдоступно ключу: {', '.join(AVAILABLE) or 'список не получен'}\nffmpeg: {'есть' if FFMPEG else 'нет'}")
     for model in dict.fromkeys([MODEL, FAST_MODEL]):
         try:
             out = await groq([{"role": "user", "content": "скажи ок"}], model=model, max_tokens=10)
@@ -882,6 +927,7 @@ async def main():
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=None))
     me = await bot.get_me()
     BOT_ID, BOT_USERNAME = me.id, me.username or ""
+    await pick_models()
     log.info("запущен как @%s", BOT_USERNAME)
 
     await start_web()
