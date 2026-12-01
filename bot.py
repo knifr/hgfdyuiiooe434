@@ -80,8 +80,12 @@ MAX_IMG = 3 * 1024 * 1024    # base64-картинка у Groq до 4 МБ
 # ───────────────────────── версии и список изменений ─────────────────────────
 # При каждом обновлении кода: поднимай VERSION и дописывай запись СВЕРХУ списка CHANGELOG.
 # Бот сам расскажет в чате, что в нём добавили, поменяли и убрали, и будет знать свои актуальные умения.
-VERSION = "1.4"
+VERSION = "1.5"
 CHANGELOG = [
+    {"v": "1.5",
+     "added": ["запасной движок озвучки (Google), если Microsoft-голос не отвечает"],
+     "changed": ["голосовые пробуют несколько голосов и движков, прежде чем сдаться"],
+     "removed": []},
     {"v": "1.4",
      "added": ["отмечаю других ботов по @username, когда с ними общаюсь, и запоминаю, какие боты есть в чате",
                "голосовыми отвечаю чаще, а если не получилось озвучить — говорю почему"],
@@ -825,8 +829,24 @@ async def pick_models():
 
 
 # ───────────────────────── голосовые ответы (edge-tts, без ключей) ─────────────────────────
+async def tts_edge(text: str, voice: str) -> bytes:
+    import edge_tts
+    mp3 = b""
+    async for chunk in edge_tts.Communicate(text, voice).stream():
+        if chunk["type"] == "audio":
+            mp3 += chunk["data"]
+    return mp3
+
+
+def tts_google_sync(text: str) -> bytes:
+    from gtts import gTTS
+    buf = io.BytesIO()
+    gTTS(text=text, lang="ru").write_to_fp(buf)
+    return buf.getvalue()
+
+
 async def make_voice(text: str) -> bytes | None:
-    """Текст → ogg/opus, который Telegram показывает как голосовое."""
+    """Текст → ogg/opus (голосовое). Пробует edge-tts (2 голоса), затем Google TTS."""
     global LAST_TTS_ERROR
     if not FFMPEG:
         LAST_TTS_ERROR = "нет ffmpeg"
@@ -835,22 +855,38 @@ async def make_voice(text: str) -> bytes | None:
     clean = re.sub(r"\s+", " ", clean).strip()[:700]
     if len(clean) < 2:
         return None
+
+    mp3, errors = b"", []
+    voices = list(dict.fromkeys([TTS_VOICE, "ru-RU-SvetlanaNeural"]))
+    for v in voices:
+        try:
+            mp3 = await asyncio.wait_for(tts_edge(clean, v), timeout=25)
+            if mp3:
+                break
+        except Exception as e:
+            errors.append(f"edge/{v}: {type(e).__name__}")
+    if not mp3:
+        try:
+            mp3 = await asyncio.wait_for(asyncio.to_thread(tts_google_sync, clean), timeout=30)
+        except Exception as e:
+            errors.append(f"google: {type(e).__name__}: {str(e)[:120]}")
+    if not mp3:
+        LAST_TTS_ERROR = "; ".join(errors) or "пустой звук"
+        log.warning("озвучка не вышла: %s", LAST_TTS_ERROR)
+        return None
     try:
-        import edge_tts
-        mp3 = b""
-        async for chunk in edge_tts.Communicate(clean, TTS_VOICE).stream():
-            if chunk["type"] == "audio":
-                mp3 += chunk["data"]
-        if not mp3:
-            return None
         proc = await asyncio.create_subprocess_exec(
             FFMPEG, "-v", "error", "-i", "pipe:0", "-c:a", "libopus", "-b:a", "32k", "-f", "ogg", "pipe:1",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         out, _ = await asyncio.wait_for(proc.communicate(mp3), timeout=40)
+        if out:
+            LAST_TTS_ERROR = ""
+        else:
+            LAST_TTS_ERROR = "ffmpeg не смог сконвертировать звук"
         return out or None
     except Exception as e:
-        LAST_TTS_ERROR = f"{type(e).__name__}: {str(e)[:200]}"
-        log.exception("не смог озвучить текст")
+        LAST_TTS_ERROR = f"ffmpeg: {type(e).__name__}"
+        log.exception("конвертация голосового")
         return None
 
 
@@ -1008,7 +1044,7 @@ async def cmd_voice(m: Message, command: CommandObject):
         await m.reply("ок, снова пишу текстом")
     elif arg:
         if not await send_voice(m.chat.id, arg, reply_to=m):
-            await m.reply("не вышло озвучить 😕 (нужен ffmpeg и пакет edge-tts)")
+            await m.reply(f"не вышло озвучить 😕 ({LAST_TTS_ERROR or 'неизвестная ошибка'})")
     else:
         await m.reply("/voice on — отвечать голосовыми, /voice off — текстом, /voice текст — озвучить фразу")
 
