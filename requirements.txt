@@ -4,3 +4,4 @@ tzdata
 pypdf
 imageio-ffmpeg
 edge-tts>=7.0
+gTTS
