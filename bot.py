@@ -40,6 +40,7 @@ log = logging.getLogger("friend-bot")
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip().strip("\"'")
 GROQ_API_KEY = os.environ["GROQ_API_KEY"].strip().strip("\"'")
 LAST_ERROR = ""
+LAST_TTS_ERROR = ""
 
 # Основная модель для болтовни. MODEL=groq/compound — бот сам ищет в интернете.
 MODEL = os.getenv("MODEL", "llama-3.3-70b-versatile")
@@ -54,7 +55,7 @@ NAMES = [n.strip().lower() for n in os.getenv("BOT_NAMES", "бот,ботик").
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Europe/Moscow"))
 
 RANDOM_CHANCE = float(os.getenv("RANDOM_CHANCE", "0.07"))
-BOT_REPLY_CHANCE = float(os.getenv("BOT_REPLY_CHANCE", "0.4"))
+BOT_REPLY_CHANCE = float(os.getenv("BOT_REPLY_CHANCE", "0.6"))
 BORED_MIN = int(os.getenv("BORED_MIN_MINUTES", "40"))
 BORED_MAX = int(os.getenv("BORED_MAX_MINUTES", "150"))
 BORED_MAX_STREAK = int(os.getenv("BORED_MAX_STREAK", "2"))
@@ -62,7 +63,7 @@ NIGHT_START = int(os.getenv("NIGHT_START", "1"))
 NIGHT_END = int(os.getenv("NIGHT_END", "9"))
 HISTORY_LEN = int(os.getenv("HISTORY_LEN", "40"))
 TTS_VOICE = os.getenv("TTS_VOICE", "ru-RU-DmitryNeural")   # ru-RU-SvetlanaNeural — женский
-VOICE_CHANCE = float(os.getenv("VOICE_CHANCE", "0.1"))     # шанс ответить голосовым, когда обращаются к боту
+VOICE_CHANCE = float(os.getenv("VOICE_CHANCE", "0.3"))     # шанс ответить голосовым, когда обращаются к боту
 VOICE_ON_VOICE = os.getenv("VOICE_ON_VOICE", "1") == "1"   # на голосовое отвечать голосовым
 REACT_CHANCE = float(os.getenv("REACT_CHANCE", "0.25"))          # шанс поставить реакцию на обычное сообщение
 BOT_ARGUE_CHANCE = float(os.getenv("BOT_ARGUE_CHANCE", "0.7"))   # шанс влезть, когда боты спорят между собой
@@ -79,8 +80,13 @@ MAX_IMG = 3 * 1024 * 1024    # base64-картинка у Groq до 4 МБ
 # ───────────────────────── версии и список изменений ─────────────────────────
 # При каждом обновлении кода: поднимай VERSION и дописывай запись СВЕРХУ списка CHANGELOG.
 # Бот сам расскажет в чате, что в нём добавили, поменяли и убрали, и будет знать свои актуальные умения.
-VERSION = "1.3"
+VERSION = "1.4"
 CHANGELOG = [
+    {"v": "1.4",
+     "added": ["отмечаю других ботов по @username, когда с ними общаюсь, и запоминаю, какие боты есть в чате",
+               "голосовыми отвечаю чаще, а если не получилось озвучить — говорю почему"],
+     "changed": ["другим ботам теперь всегда отвечаю реплаем, чтобы Telegram точно доставил им сообщение"],
+     "removed": []},
     {"v": "1.3",
      "added": ["умею отвечать голосовыми сообщениями (на просьбу «скажи голосом», на твоё голосовое, командой /voice)",
                "команда /debug теперь показывает, какие сообщения до меня реально долетают и видят ли меня боты"],
@@ -674,6 +680,11 @@ async def generate(chat_id: int, instruction: str, allow_skip: bool = False) -> 
     system = SYSTEM.replace("__NAME__", bname(chat_id))
     if c.get("notes"):
         system += f"\n\nЧто ты знаешь про эту компанию:\n{c['notes']}"
+    known_bots = c.get("bots", {})
+    if known_bots:
+        lst = ", ".join(f"@{u} ({n})" for u, n in known_bots.items())
+        system += (f"\n\nДругие боты в чате: {lst}. Когда отвечаешь боту или зовёшь его в разговор, "
+                   f"обязательно ставь его @username в начале реплики.")
     system += f"\n\nТвоя текущая версия {VERSION}. Последние изменения в тебе (ты в курсе, что тебя обновляют):\n{changelog_text(limit=2)}"
     system += f"\n\nСейчас {datetime.now(TZ):%H:%M} по местному времени."
     if allow_skip:
@@ -816,7 +827,9 @@ async def pick_models():
 # ───────────────────────── голосовые ответы (edge-tts, без ключей) ─────────────────────────
 async def make_voice(text: str) -> bytes | None:
     """Текст → ogg/opus, который Telegram показывает как голосовое."""
+    global LAST_TTS_ERROR
     if not FFMPEG:
+        LAST_TTS_ERROR = "нет ffmpeg"
         return None
     clean = re.sub(r"[^\w\s.,!?:;()\-—'\"«»%]", " ", text)
     clean = re.sub(r"\s+", " ", clean).strip()[:700]
@@ -835,7 +848,8 @@ async def make_voice(text: str) -> bytes | None:
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         out, _ = await asyncio.wait_for(proc.communicate(mp3), timeout=40)
         return out or None
-    except Exception:
+    except Exception as e:
+        LAST_TTS_ERROR = f"{type(e).__name__}: {str(e)[:200]}"
         log.exception("не смог озвучить текст")
         return None
 
@@ -1014,6 +1028,12 @@ async def cmd_debug(m: Message):
         info += (f"\nприватность в группах: {'ВЫКЛЮЧЕНА (видит все сообщения)' if me.can_read_all_group_messages else 'ВКЛЮЧЕНА (видит не всё!)'}")
     except Exception:
         pass
+    try:
+        import edge_tts  # noqa
+        tts_ok = "edge-tts установлен"
+    except Exception as e:
+        tts_ok = f"edge-tts НЕ установлен ({e})"
+    info += f"\n{tts_ok}, последняя ошибка озвучки: {LAST_TTS_ERROR or 'нет'}"
     info += f"\nголос: {TTS_VOICE}, версия бота: {VERSION}\nимена: {', '.join(NAMES + AUTO_NAMES)}"
     info += "\n\nпоследние входящие (если сообщения Mira тут нет — Telegram их мне не отдаёт):"
     for t, ch, who, isb, addr, txt in list(SEEN)[-8:]:
@@ -1052,6 +1072,8 @@ async def on_message(m: Message):
         save_state()
         if old and vkey(old) < vkey(VERSION) and m.chat.type != "channel":
             asyncio.create_task(announce_update(chat_id, old))
+    if is_bot and m.from_user.username:
+        c.setdefault("bots", {})[m.from_user.username] = m.from_user.full_name
     if is_bot:
         log.info("сообщение от бота %s: %s", m.from_user.username, (m.text or m.caption or "<медиа>")[:80])
 
@@ -1127,13 +1149,18 @@ async def on_message(m: Message):
                 else:
                     await m.reply("у меня лимит Groq кончился, отвечу чуть позже 😴")
             return
+        if is_bot and m.from_user.username and f"@{m.from_user.username}".lower() not in text.lower():
+            text = f"@{m.from_user.username} {text}"
         history[chat_id].append((bname(chat_id), text))
         want_voice = addressed and not is_bot and (
             c.get("voice_mode") or VOICE_RE.search(request)
             or (VOICE_ON_VOICE and (m.voice or m.video_note)) or random.random() < VOICE_CHANCE)
-        if want_voice and await send_voice(chat_id, text, reply_to=m):
-            return
-        if addressed:
+        if want_voice:
+            if await send_voice(chat_id, text, reply_to=m):
+                return
+            if VOICE_RE.search(request) or c.get("voice_mode"):
+                await m.reply(f"голосом не вышло ({LAST_TTS_ERROR or 'неизвестная ошибка'}), пишу текстом")
+        if addressed or is_bot:
             await m.reply(text)  # боту тоже отвечаем реплаем, чтобы он получил обращение
         else:
             await m.answer(text)
