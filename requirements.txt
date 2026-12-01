@@ -3,4 +3,4 @@ aiohttp>=3.9
 tzdata
 pypdf
 imageio-ffmpeg
-edge-tts
+edge-tts>=7.0
