@@ -24,7 +24,8 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ContentType
 from aiogram.filters import Command, CommandObject
-from aiogram.types import BufferedInputFile, Message, MessageReactionUpdated, ReactionTypeEmoji
+from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+                           Message, MessageReactionUpdated, ReactionTypeEmoji)
 from aiohttp import web
 
 try:  # ffmpeg-бинарник приходит с пакетом imageio-ffmpeg, отдельно ставить не надо
@@ -80,8 +81,12 @@ MAX_IMG = 3 * 1024 * 1024    # base64-картинка у Groq до 4 МБ
 # ───────────────────────── версии и список изменений ─────────────────────────
 # При каждом обновлении кода: поднимай VERSION и дописывай запись СВЕРХУ списка CHANGELOG.
 # Бот сам расскажет в чате, что в нём добавили, поменяли и убрали, и будет знать свои актуальные умения.
-VERSION = "1.5"
+VERSION = "1.6"
 CHANGELOG = [
+    {"v": "1.6",
+     "added": ["команда /voices — выбор голоса кнопками (разные голоса для озвучки), выбор запоминается для чата",
+               "точно знаю, что умею отвечать голосовыми, и не отнекиваюсь «микрофон в отпуске»"],
+     "changed": [], "removed": []},
     {"v": "1.5",
      "added": ["запасной движок озвучки (Google), если Microsoft-голос не отвечает"],
      "changed": ["голосовые пробуют несколько голосов и движков, прежде чем сдаться"],
@@ -157,6 +162,15 @@ MUSIC_RE = re.compile(
     re.IGNORECASE,
 )
 
+VOICES = {
+    "dmitry": ("🧔 Дмитрий (муж.)", "ru-RU-DmitryNeural"),
+    "svetlana": ("👩 Светлана (жен.)", "ru-RU-SvetlanaNeural"),
+    "andrew": ("🎙 Эндрю (муж., мультиязычный)", "en-US-AndrewMultilingualNeural"),
+    "brian": ("😎 Брайан (муж., мультиязычный)", "en-US-BrianMultilingualNeural"),
+    "ava": ("💁 Ава (жен., мультиязычная)", "en-US-AvaMultilingualNeural"),
+    "emma": ("👧 Эмма (жен., мультиязычная)", "en-US-EmmaMultilingualNeural"),
+    "google": ("🤖 Google (робот, запасной)", "google"),
+}
 VOICE_RE = re.compile(r"(голосов\w+|голосом|войс\w*|озвуч\w+|наговори|скажи вслух|ответь голос)", re.IGNORECASE)
 SEEN: deque = deque(maxlen=12)   # последние входящие — для /debug
 TRIGGER_RE = re.compile(
@@ -684,6 +698,9 @@ async def generate(chat_id: int, instruction: str, allow_skip: bool = False) -> 
     system = SYSTEM.replace("__NAME__", bname(chat_id))
     if c.get("notes"):
         system += f"\n\nЧто ты знаешь про эту компанию:\n{c['notes']}"
+    system += ("\n\nТы УМЕЕШЬ отвечать голосовыми сообщениями (их озвучивает отдельный модуль), ставить реакции и "
+               "кидать треки в mp3. Никогда не говори, что у тебя «нет микрофона», «микрофон в отпуске» и т.п.: "
+               "если голосом не вышло — это временный сбой, так и скажи.")
     known_bots = c.get("bots", {})
     if known_bots:
         lst = ", ".join(f"@{u} ({n})" for u, n in known_bots.items())
@@ -845,7 +862,7 @@ def tts_google_sync(text: str) -> bytes:
     return buf.getvalue()
 
 
-async def make_voice(text: str) -> bytes | None:
+async def make_voice(text: str, voice: str | None = None) -> bytes | None:
     """Текст → ogg/opus (голосовое). Пробует edge-tts (2 голоса), затем Google TTS."""
     global LAST_TTS_ERROR
     if not FFMPEG:
@@ -857,7 +874,8 @@ async def make_voice(text: str) -> bytes | None:
         return None
 
     mp3, errors = b"", []
-    voices = list(dict.fromkeys([TTS_VOICE, "ru-RU-SvetlanaNeural"]))
+    chosen = voice or TTS_VOICE
+    voices = [] if chosen == "google" else list(dict.fromkeys([chosen, TTS_VOICE, "ru-RU-SvetlanaNeural"]))
     for v in voices:
         try:
             mp3 = await asyncio.wait_for(tts_edge(clean, v), timeout=25)
@@ -892,7 +910,7 @@ async def make_voice(text: str) -> bytes | None:
 
 async def send_voice(chat_id: int, text: str, reply_to: Message | None = None) -> bool:
     await bot.send_chat_action(chat_id, ChatAction.RECORD_VOICE)
-    data = await make_voice(text)
+    data = await make_voice(text, chats.get(chat_id, {}).get("tts_voice"))
     if not data:
         return False
     try:
@@ -1046,7 +1064,30 @@ async def cmd_voice(m: Message, command: CommandObject):
         if not await send_voice(m.chat.id, arg, reply_to=m):
             await m.reply(f"не вышло озвучить 😕 ({LAST_TTS_ERROR or 'неизвестная ошибка'})")
     else:
-        await m.reply("/voice on — отвечать голосовыми, /voice off — текстом, /voice текст — озвучить фразу")
+        await m.reply("/voice on — отвечать голосовыми, /voice off — текстом, /voice текст — озвучить фразу, /voices — выбрать голос")
+
+
+@dp.message(Command("voices"))
+async def cmd_voices(m: Message):
+    c = touch_chat(m)
+    cur = c.get("tts_voice") or TTS_VOICE
+    rows = [[InlineKeyboardButton(text=("✅ " if code == cur else "") + title, callback_data=f"tts:{key}")]
+            for key, (title, code) in VOICES.items()]
+    await m.reply("Выбери голос, которым я буду говорить 🎙", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.startswith("tts:"))
+async def on_voice_pick(cb: CallbackQuery):
+    key = (cb.data or "")[4:]
+    if key not in VOICES or not cb.message:
+        await cb.answer()
+        return
+    chat_id = cb.message.chat.id
+    chats.setdefault(chat_id, {})["tts_voice"] = VOICES[key][1]
+    save_state()
+    await cb.answer("Голос выбран")
+    if not await send_voice(chat_id, "Привет! Вот так я теперь буду звучать."):
+        await bot.send_message(chat_id, f"выбрал голос, но озвучить пока не вышло ({LAST_TTS_ERROR or '?'})")
 
 
 @dp.message(Command("changelog"))
@@ -1070,7 +1111,7 @@ async def cmd_debug(m: Message):
     except Exception as e:
         tts_ok = f"edge-tts НЕ установлен ({e})"
     info += f"\n{tts_ok}, последняя ошибка озвучки: {LAST_TTS_ERROR or 'нет'}"
-    info += f"\nголос: {TTS_VOICE}, версия бота: {VERSION}\nимена: {', '.join(NAMES + AUTO_NAMES)}"
+    info += f"\nголос: {chats.get(m.chat.id, {}).get('tts_voice') or TTS_VOICE}, версия бота: {VERSION}\nимена: {', '.join(NAMES + AUTO_NAMES)}"
     info += "\n\nпоследние входящие (если сообщения Mira тут нет — Telegram их мне не отдаёт):"
     for t, ch, who, isb, addr, txt in list(SEEN)[-8:]:
         info += f"\n{t} [{'бот' if isb else 'чел'}] {who}{' → мне' if addr else ''}: {txt}"
