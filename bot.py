@@ -134,6 +134,7 @@ http: aiohttp.ClientSession
 bot: Bot
 BOT_ID = 0
 BOT_USERNAME = ""
+AUTO_NAMES: list[str] = []   # имя и username бота из Telegram, заполняются при старте
 
 
 def load_state():
@@ -829,11 +830,14 @@ def name_mentioned(text: str, chat_id: int = 0) -> bool:
     t = (text or "").lower()
     if BOT_USERNAME and f"@{BOT_USERNAME.lower()}" in t:
         return True
-    names = list(NAMES)
+    exact = list(NAMES)
+    stems = list(AUTO_NAMES)  # с возможными окончаниями: Опиуман → Опиумана, Опиуману...
     custom = chats.get(chat_id, {}).get("name")
     if custom:
-        names.append(custom.lower())
-    return any(re.search(rf"\b{re.escape(n)}\b", t) for n in names)
+        stems.append(custom.lower())
+    if any(re.search(rf"\b{re.escape(n)}\b", t) for n in exact):
+        return True
+    return any(re.search(rf"\b{re.escape(n)}\w{{0,3}}\b", t) for n in stems if len(n) >= 3)
 
 
 def is_addressed(m: Message, text: str) -> bool:
@@ -913,6 +917,8 @@ async def on_message(m: Message):
     chat_id = m.chat.id
     c = touch_chat(m)
     is_bot = m.from_user.is_bot
+    if is_bot:
+        log.info("сообщение от бота %s: %s", m.from_user.username, (m.text or m.caption or "<медиа>")[:80])
 
     base_text = m.text or m.caption or ""
     addressed = is_addressed(m, base_text)
@@ -949,7 +955,8 @@ async def on_message(m: Message):
 
     argue = False
     if is_bot:
-        if c["bot_chain"] >= BOT_CHAIN_MAX:  # защита от бесконечной переписки ботов
+        # защита от бесконечной переписки ботов; если зовут по имени — отвечаем, но до жёсткого предела
+        if c["bot_chain"] >= (BOT_CHAIN_MAX * 2 if addressed else BOT_CHAIN_MAX):
             return
         argue = bots_arguing(chat_id)
         should = addressed or random.random() < (BOT_ARGUE_CHANCE if argue else BOT_REPLY_CHANCE)
@@ -977,12 +984,15 @@ async def on_message(m: Message):
             instruction = "Ответь на последнее сообщение так, как ответил бы друг в чате."
         text = await generate(chat_id, instruction, allow_skip=not addressed)
         if not text:
-            if addressed and m.chat.type == "private" and LAST_ERROR:
-                await m.answer(f"⚠️ не смог ответить, ошибка Groq: {LAST_ERROR}")
+            if addressed and LAST_ERROR and not is_bot:
+                if m.chat.type == "private":
+                    await m.answer(f"⚠️ не смог ответить, ошибка Groq: {LAST_ERROR}")
+                else:
+                    await m.reply("у меня лимит Groq кончился, отвечу чуть позже 😴")
             return
         history[chat_id].append((bname(chat_id), text))
         if addressed:
-            await m.reply(text)
+            await m.reply(text)  # боту тоже отвечаем реплаем, чтобы он получил обращение
         else:
             await m.answer(text)
 
@@ -1043,6 +1053,11 @@ async def main():
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=None))
     me = await bot.get_me()
     BOT_ID, BOT_USERNAME = me.id, me.username or ""
+    for n in (me.first_name, me.username):
+        n = (n or "").strip().lower()
+        if n and n not in AUTO_NAMES:
+            AUTO_NAMES.append(n)
+    log.info("откликаюсь на имена: %s", ", ".join(NAMES + AUTO_NAMES))
     await pick_models()
     log.info("запущен как @%s", BOT_USERNAME)
 
